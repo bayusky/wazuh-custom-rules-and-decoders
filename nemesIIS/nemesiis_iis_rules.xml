@@ -1,0 +1,501 @@
+<!--
+  Vendor   : Microsoft IIS + ASP.NET (.NET Framework) - NemesIIS (CVE-2026-142748) detection
+  Format   : IIS W3C (log_format iis, built-in web-accesslog decoders) / windows_eventchannel (JSON) / syscheck (FIM)
+  Version  : v1.1
+  Rule IDs : 400200-400259 (shift the range if it overlaps your existing reservations)
+  Wazuh    : 4.x (tested design target 4.10+)
+  Author   : bayusky
+  Deploy   : /var/ossec/etc/rules/nemesiis_iis_rules.xml
+  Depends  : built-in ruleset only (web access log, Windows eventchannel, Sysmon, syscheck)
+  Changelog:
+    v1.1 - Generic release: removed dependency on site-specific rules; Windows event rules attach via
+           <if_group>windows</if_group> + eventID so built-in children cannot mask them; added 4688
+           command-line rules (400226, 400227) for hosts with "Include command line in process creation events".
+    v1.0 - Initial release (IOC sources: Huntress, Field Effect, ThreatDefence, CERT-FR, as of 2026-12-12).
+  Coverage:
+    A. IIS request patterns + burst / multi-host correlation        400200-400216
+    B. w3wp.exe children via Security 4688                          400220-400227
+    C. w3wp.exe children / file creation / key theft via Sysmon     400230-400234
+    D. FIM: web shells, web root scripts, Temp drops, ransom note   400240-400248
+    E. Persistence (4698 / 7045) and ASP.NET 1316 ViewState         400250-400254
+    F. Chain: exploit request followed by w3wp.exe child            400257
+  Prerequisites on IIS agents:
+    - IIS W3C logs collected with <log_format>iis</log_format>
+    - Audit Process Creation (4688) with ParentProcessName (Server 2016+); command line optional
+    - Sysmon optional (rules C); FIM block from agent_conf_nemesiis_iis.xml (rules D)
+  Known limitations:
+    - Behind a reverse proxy / load balancer / WAF, c-ip is the proxy address unless X-Forwarded-For is
+      logged; 400215/400216 (same_srcip) then aggregate all clients.
+    - Request rules match the raw line (cs-uri-stem + cs-uri-query). A 404/400 status does NOT mean safe.
+    - Raw UTF-8 bytes (\xE2\x80\x9D) assume PCRE2 byte mode in analysisd; percent-encoded forms are also
+      covered. Validate 400202 with a real sample in wazuh-logtest.
+    - 4688 has no ParentProcessName on Server 2012 / 2012 R2 (no NemesIIS fix there either) -> rules B silent.
+    - Without 4688 command line or Sysmon, grandchildren (w3wp > cmd > whoami) and command-line IOCs are not visible.
+    - Custom rules in other files that are direct children of 67027/60228/61138 and lack the "windows" group
+      can still match first and mask rules B/E; check Phase 3 in wazuh-logtest.
+    - 400257 relies on if_matched_group across different event sources of one agent; verify on a test VM
+      (wazuh-logtest is single-event).
+    - HTTPERR logs are not in iis format and are not covered.
+    - FIM paths are reported lower-case on Windows; all FIM regexes are case-insensitive.
+-->
+
+<group name="nemesiis,iis,">
+
+  <!-- =========================================================== -->
+  <!-- A. IIS request patterns (parent: any accesslog rule)        -->
+  <!--    <if_group> is used because a 404 matches built-in 31101  -->
+  <!--    first; a direct child of 31100 would never be evaluated. -->
+  <!-- =========================================================== -->
+
+  <rule id="400200" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)aspnet_webadmin</regex>
+    <description>NemesIIS: request to WinSxS aspnet_webadmin carrier page - CVE-2026-142748 exploitation attempt</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_exploit,</group>
+  </rule>
+
+  <rule id="400201" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)Shared(\+|%20)Sub(\+|%20)New|Sub(\+|%20)R\(__ctrl\)|__ctrl|(#|%23)Const(\+|%20)P=1|(#|%23)If(\+|%20)P=0</regex>
+    <description>NemesIIS: VB.NET code injection fragment in request - CVE-2026-142748 exploitation attempt</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1059</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_exploit,</group>
+  </rule>
+
+  <rule id="400202" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)(%E2%80%9[CD]|%EF%BC%82|\xE2\x80[\x9C\x9D]|\xEF\xBC\x82).*(%E2%80%A[89]|\xE2\x80[\xA8\xA9])</regex>
+    <description>NemesIIS: Unicode quote followed by Unicode line separator in request (CERT-FR pattern)</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_exploit,</group>
+  </rule>
+
+  <rule id="400203" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)NEMESIIS|ENDNMSS</regex>
+    <description>NemesIIS: exploit tool marker string in request</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_exploit,</group>
+  </rule>
+
+  <rule id="400204" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)[/\\=]o_[A-Za-z0-9]{6}\.txt</regex>
+    <description>NemesIIS: command output read-back request (o_XXXXXX.txt) - possible successful code execution</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1059.003</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_exploit,</group>
+  </rule>
+
+  <rule id="400205" level="10">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)WinSxS|(/\.\.\.){5,}|(%2F\.\.\.){5,}</regex>
+    <description>NemesIIS: WinSxS path or dot-segment run in request</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1083</id>
+    </mitre>
+    <group>nemesiis_request,</group>
+  </rule>
+
+  <rule id="400206" level="12">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?i)/default_jsbg\.ashx|/_vti_[0-9a-f]{6}\.aspx|/w[0-9a-f]{8}\.aspx|\.q7x(\s|\?|$)</regex>
+    <description>NemesIIS: request to known post-exploitation web shell name</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_webshell,</group>
+  </rule>
+
+  <rule id="400207" level="10">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">(?&lt;![\d.])(149\.104\.111\.71|38\.33\.137\.165|45\.248\.9\.172|45\.86\.68\.64|180\.71\.194\.241|23\.166\.88\.6|38\.114\.120\.119|179\.43\.175\.22|132\.243\.175\.158|129\.226\.91\.205|38\.102\.85\.181|45\.39\.198\.18)(?![\d.])</regex>
+    <description>NemesIIS: request from known NemesIIS campaign IP address</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_ioc,</group>
+  </rule>
+
+  <rule id="400208" level="6">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">\s/\([Xx]\([^)\s]{1,32}\)\)/</regex>
+    <description>NemesIIS: ASP.NET cookieless token in request path</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,</group>
+  </rule>
+
+  <rule id="400209" level="6">
+    <if_group>accesslog</if_group>
+    <regex type="pcre2">\s(GET|POST|HEAD|PUT|OPTIONS|PROPFIND)\s/\S{250,}</regex>
+    <description>NemesIIS: request URI stem of 250 characters or more (path-check bypass length)</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_request,nemesiis_long_uri,</group>
+  </rule>
+
+  <!-- Correlation (A) -->
+  <rule id="400215" level="13" frequency="3" timeframe="60">
+    <if_matched_group>nemesiis_exploit</if_matched_group>
+    <same_srcip/>
+    <description>NemesIIS: burst of exploitation requests from the same source - active exploitation</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_burst,</group>
+  </rule>
+
+  <rule id="400216" level="12" frequency="5" timeframe="600">
+    <if_matched_group>nemesiis_request</if_matched_group>
+    <same_srcip/>
+    <global_frequency/>
+    <description>NemesIIS: same source sending NemesIIS request patterns across IIS hosts</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1595.002</id>
+    </mitre>
+    <group>nemesiis_spray,</group>
+  </rule>
+
+  <!-- =========================================================== -->
+  <!-- B. Security 4688 (process creation)                         -->
+  <!--    Order matters: command-line rules first, catch-all last. -->
+  <!-- =========================================================== -->
+
+  <rule id="400226" level="15">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)NEMESIIS|ENDNMSS|o_[A-Za-z0-9]{6}\.txt|\\KB\d+\.tmp|echo\s+RCE|set\s+/a|-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|\bIEX\b|DownloadString|Net\.WebClient|certutil.*(-decode|-urlcache)|machineKey|validationKey|decryptionKey|AutoGenKey|aspnet_regiis.*-pd|EdgeComponentStaging|--bypass|169\.254\.169\.254|metadata\.google|connectionString|AWS_ACCESS_KEY|DATABASE_URL|WriteAllBytes</field>
+    <description>NemesIIS: IIS worker process child with NemesIIS post-exploitation command line (4688)</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1059</id>
+      <id>T1552.001</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,</group>
+  </rule>
+
+  <rule id="400227" level="12">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)AutoGenKey|aspnet_regiis.{0,40}\s-pd|appcmd.{0,60}section:machineKey|(findstr|find)(\.exe)?\s.{0,120}(machineKey|validationKey|decryptionKey)</field>
+    <description>NemesIIS: ASP.NET machine key harvesting command (4688)</description>
+    <mitre>
+      <id>T1552.001</id>
+      <id>T1552.002</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_machinekey,</group>
+  </rule>
+
+  <rule id="400220" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(gp|nw|cve|winsvc|netsvc|nm-helper|AGHelper_x64|v8agent)\.exe$</field>
+    <description>NemesIIS: known NemesIIS post-exploitation binary executed</description>
+    <mitre>
+      <id>T1204.002</id>
+      <id>T1068</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_ioc,</group>
+  </rule>
+
+  <rule id="400221" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|ipconfig|tasklist|netstat|net|net1|route|systeminfo|arp|nltest|quser|query|nslookup|findstr|find|reg|schtasks|sc|wmic|appcmd|aspnet_regiis|netsh)\.exe$</field>
+    <description>NemesIIS: IIS worker process spawned shell or discovery tool - web server code execution</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1059.003</id>
+      <id>T1082</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,</group>
+  </rule>
+
+  <rule id="400222" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(certutil|curl|bitsadmin|mshta|rundll32|regsvr32|wscript|cscript|python|pythonw|msiexec)\.exe$</field>
+    <description>NemesIIS: IIS worker process spawned download or proxy-execution binary</description>
+    <mitre>
+      <id>T1105</id>
+      <id>T1218</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,</group>
+  </rule>
+
+  <rule id="400223" level="12">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(Windows\\Temp|Users\\Public|ProgramData|PerfLogs)\\|\\AppData\\Local\\Temp\\</field>
+    <description>NemesIIS: IIS worker process launched executable from staging directory</description>
+    <mitre>
+      <id>T1105</id>
+      <id>T1204.002</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,</group>
+  </rule>
+
+  <rule id="400224" level="8">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\vbc\.exe$</field>
+    <description>NemesIIS: IIS worker process started VB.NET compiler - verify on C#-only applications</description>
+    <mitre>
+      <id>T1027.004</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_compile,</group>
+  </rule>
+
+  <!-- Catch-all: must stay after 400220-400224 and 400226 -->
+  <rule id="400225" level="7">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4688$</field>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2" negate="yes">(?i)\\(csc|vbc|conhost|werfault|cvtres)\.exe$</field>
+    <description>NemesIIS: IIS worker process spawned uncommon child process</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_process,</group>
+  </rule>
+
+  <!-- =========================================================== -->
+  <!-- C. Sysmon (EID 1 / 11) - only on hosts with Sysmon          -->
+  <!-- =========================================================== -->
+
+  <rule id="400230" level="15">
+    <if_group>sysmon</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)NEMESIIS|ENDNMSS|o_[A-Za-z0-9]{6}\.txt|\\KB\d+\.tmp|echo\s+RCE|set\s+/a|-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|\bIEX\b|DownloadString|Net\.WebClient|certutil.*(-decode|-urlcache)|machineKey|validationKey|decryptionKey|AutoGenKey|aspnet_regiis.*-pd|EdgeComponentStaging|--bypass|169\.254\.169\.254|metadata\.google|connectionString|AWS_ACCESS_KEY|DATABASE_URL|WriteAllBytes</field>
+    <description>NemesIIS: IIS worker process child with NemesIIS post-exploitation command line (Sysmon)</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1059</id>
+      <id>T1552.001</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,nemesiis_sysmon,</group>
+  </rule>
+
+  <rule id="400231" level="14">
+    <if_group>sysmon</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|ipconfig|tasklist|netstat|net|net1|route|systeminfo|arp|nltest|quser|query|nslookup|findstr|find|reg|schtasks|sc|wmic|appcmd|aspnet_regiis|netsh|certutil|curl|bitsadmin|mshta|rundll32|regsvr32|wscript|cscript|python|pythonw|msiexec)\.exe$</field>
+    <description>NemesIIS: IIS worker process spawned shell, discovery or LOLBin (Sysmon)</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1059.003</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_w3wp_child,nemesiis_sysmon,</group>
+  </rule>
+
+  <rule id="400232" level="12">
+    <if_group>sysmon</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)AutoGenKey|aspnet_regiis.{0,40}\s-pd|appcmd.{0,60}section:machineKey|(findstr|find)(\.exe)?\s.{0,120}(machineKey|validationKey|decryptionKey)</field>
+    <description>NemesIIS: ASP.NET machine key harvesting command (Sysmon)</description>
+    <mitre>
+      <id>T1552.001</id>
+      <id>T1552.002</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_machinekey,nemesiis_sysmon,</group>
+  </rule>
+
+  <rule id="400233" level="8">
+    <if_group>sysmon</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\vbc\.exe$</field>
+    <description>NemesIIS: IIS worker process started VB.NET compiler (Sysmon)</description>
+    <mitre>
+      <id>T1027.004</id>
+    </mitre>
+    <group>nemesiis_process,nemesiis_compile,nemesiis_sysmon,</group>
+  </rule>
+
+  <rule id="400234" level="12">
+    <if_group>sysmon</if_group>
+    <field name="win.system.eventID">^11$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\inetsrv\\w3wp\.exe$</field>
+    <field name="win.eventdata.targetFilename" type="pcre2">(?i)\.(aspx|ashx|asmx|q7x|exe|ps1|bat|cmd|vbs|b64)$|\\o_[A-Za-z0-9]{6}\.txt$|\\KB\d+\.tmp$|\\zz_probe\.txt$</field>
+    <field name="win.eventdata.targetFilename" type="pcre2" negate="yes">(?i)\\Temporary ASP\.NET Files\\</field>
+    <description>NemesIIS: IIS worker process wrote web shell, script, executable or command output file</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1105</id>
+    </mitre>
+    <group>nemesiis_file,nemesiis_sysmon,</group>
+  </rule>
+
+  <!-- =========================================================== -->
+  <!-- D. FIM (syscheck) - see agent_conf_nemesiis_iis.xml         -->
+  <!--    Parents: 554 file added, 550 file modified               -->
+  <!-- =========================================================== -->
+
+  <rule id="400240" level="15">
+    <if_sid>554, 550</if_sid>
+    <field name="file" type="pcre2">(?i)recovery information\.txt$|\.rox$</field>
+    <description>NemesIIS: Mallox ransomware artefact created</description>
+    <mitre>
+      <id>T1486</id>
+    </mitre>
+    <group>nemesiis_file,nemesiis_ransomware,</group>
+  </rule>
+
+  <rule id="400241" level="14">
+    <if_sid>554, 550</if_sid>
+    <field name="file" type="pcre2">(?i)\\_vti_[0-9a-f]{6}\.aspx$|\\w[0-9a-f]{8}\.aspx$|\\default_jsbg\.ashx$|\.q7x$|\\zz_probe\.txt$</field>
+    <description>NemesIIS: known NemesIIS web shell or write probe created</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_file,nemesiis_webshell,</group>
+  </rule>
+
+  <rule id="400242" level="12">
+    <if_sid>554</if_sid>
+    <field name="file" type="pcre2">(?i)\\windows\\temp\\(o_[a-z0-9]{6}\.txt|gp\.exe|cve\.exe|nw\.exe|svc\.exe|svchost\.exe|p\.ps1|[^\\]+\.b64)$</field>
+    <description>NemesIIS: post-exploitation staging file created in Windows Temp</description>
+    <mitre>
+      <id>T1105</id>
+      <id>T1074.001</id>
+    </mitre>
+    <group>nemesiis_file,nemesiis_ioc,</group>
+  </rule>
+
+  <rule id="400243" level="12">
+    <if_sid>554</if_sid>
+    <field name="file" type="pcre2">(?i)\\inetpub\\.*\.(exe|ps1|bat|cmd|vbs|b64)$|\\users\\public\\[^\\]+\.(exe|ps1|bat|cmd|vbs)$</field>
+    <description>NemesIIS: executable or script created in web root or Public folder</description>
+    <mitre>
+      <id>T1105</id>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_file,</group>
+  </rule>
+
+  <rule id="400244" level="7">
+    <if_sid>554</if_sid>
+    <field name="file" type="pcre2">(?i)\.(aspx|ashx|asmx|asax|ascx|svc)$</field>
+    <description>NemesIIS: new dynamic page created in monitored web root - verify against change request</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_file,</group>
+  </rule>
+
+  <rule id="400245" level="7">
+    <if_sid>550</if_sid>
+    <field name="file" type="pcre2">(?i)\\web\.config$</field>
+    <description>NemesIIS: web.config modified in monitored web root - review handlers and machineKey</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_file,</group>
+  </rule>
+
+  <!-- Suppression: other Windows Temp FIM churn (must stay after 400240-400242) -->
+  <rule id="400248" level="0">
+    <if_sid>554, 550, 553</if_sid>
+    <field name="file" type="pcre2">(?i)^c:\\windows\\temp\\</field>
+    <description>NemesIIS: Windows Temp FIM event without NemesIIS indicator (suppressed)</description>
+  </rule>
+
+  <!-- =========================================================== -->
+  <!-- E. Persistence and ViewState                                -->
+  <!-- =========================================================== -->
+
+  <rule id="400250" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4698$</field>
+    <field name="win.eventdata.taskName" type="pcre2">(?i)\\(MicrosoftEdgeUpdateTask[0-9a-f]{4}|WinComponent|WinUpdate|WinWatchdog|npp_\d+)$</field>
+    <description>NemesIIS: scheduled task matching NemesIIS campaign persistence name</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+    <group>nemesiis_persistence,</group>
+  </rule>
+
+  <rule id="400251" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4698$</field>
+    <field name="win.eventdata.taskContent" type="pcre2">(?i)EdgeComponentStaging|pythonw?\.exe|\\ProgramData\\(winsvc|netsvc)|MicrosoftEdgeUpdate\.cmd|_svc\.cmd</field>
+    <description>NemesIIS: scheduled task action references NemesIIS loader artefact</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+    <group>nemesiis_persistence,</group>
+  </rule>
+
+  <rule id="400252" level="14">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^7045$</field>
+    <field name="win.eventdata.imagePath" type="pcre2">(?i)\\ProgramData\\(winsvc\.exe|netsvc\\)|EdgeComponentStaging|\\Windows\\Temp\\(gp|svc|svchost|nw)\.exe|--bypass</field>
+    <description>NemesIIS: service installed with NemesIIS campaign binary</description>
+    <mitre>
+      <id>T1543.003</id>
+    </mitre>
+    <group>nemesiis_persistence,</group>
+  </rule>
+
+  <rule id="400253" level="7">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^1316$</field>
+    <field name="win.system.providerName" type="pcre2">(?i)^ASP\.NET</field>
+    <description>NemesIIS: ASP.NET ViewState verification failed</description>
+    <mitre>
+      <id>T1552.001</id>
+    </mitre>
+    <group>nemesiis_viewstate,</group>
+  </rule>
+
+  <rule id="400254" level="12" frequency="10" timeframe="600">
+    <if_matched_sid>400253</if_matched_sid>
+    <description>NemesIIS: repeated ViewState verification failures - possible stolen machine key testing</description>
+    <mitre>
+      <id>T1552.001</id>
+      <id>T1190</id>
+    </mitre>
+    <group>nemesiis_viewstate,nemesiis_machinekey,</group>
+  </rule>
+
+  <!-- =========================================================== -->
+  <!-- F. Chain: exploit request -> w3wp child on the same agent   -->
+  <!--    Verify on a test VM (if_matched_group across sources).   -->
+  <!-- =========================================================== -->
+
+  <rule id="400257" level="15" timeframe="900">
+    <if_sid>400221, 400222, 400223, 400226, 400230, 400231</if_sid>
+    <if_matched_group>nemesiis_request</if_matched_group>
+    <description>NemesIIS: IIS worker process child after NemesIIS exploitation request - probable compromise</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1505.003</id>
+    </mitre>
+    <group>nemesiis_chain,</group>
+  </rule>
+
+</group>
